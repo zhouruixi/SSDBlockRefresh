@@ -1,0 +1,21 @@
+# SSD Block Refresh
+
+Offline raw-device scanner and selective LBA refresher for Linux and Windows PE.
+
+## Range format
+
+Ranges are `OFFSET:LENGTH`, relative to the start of the physical device. Use decimal `M` and `G` units (1M = 1,000,000 bytes; 1G = 1,000,000,000 bytes), for example `--range 1G:512M`. The byte offset and length must align to the device logical sector size. Multiple `--range` arguments are allowed.
+
+## Safety model
+
+Scanning and rewriting are separate opt-ins. `--scan` reads selected ranges and prints a histogram in 20 ms latency bins, counting successfully read chunks. Review that output, then use `--scan --rewrite --threshold-ms N` in a second run to write back chunks whose read time exceeds N milliseconds. The program cannot restore data that the device cannot read. Always have a verified backup before enabling writes.
+
+Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or decimal `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
+
+## Platform status
+
+Linux uses direct block-device I/O and refuses mounted targets. Windows uses an unbuffered physical-drive handle and is intended to run from WinPE with the target disk offline. Verify the selected model, serial number, and capacity before proceeding.
+
+## GitHub Actions builds
+
+The `Build and Release` workflow can be started from the repository's **Actions** tab with **Run workflow**. It builds Linux x64 and Windows x64 binaries and stores them as downloadable workflow artifacts for 14 days. Publishing a GitHub Release automatically builds both binaries and attaches `ssd-refresh-linux-x64` and `ssd-refresh-windows-x64.exe` to that release.
