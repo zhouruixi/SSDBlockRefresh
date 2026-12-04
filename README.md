@@ -4,13 +4,13 @@ Offline raw-device scanner and selective LBA refresher for Linux and Windows PE.
 
 ## Range format
 
-Ranges are `OFFSET:LENGTH`, relative to the start of the physical device. Use decimal `M` and `G` units (1M = 1,000,000 bytes; 1G = 1,000,000,000 bytes), for example `--range 1G:512M`. The byte offset and length must align to the device logical sector size. Multiple `--range` arguments are allowed.
+Ranges are `OFFSET:LENGTH`, relative to the start of the physical device. `K`, `M`, and `G` suffixes use binary units (1K = 1024 bytes, 1M = 1024² bytes, 1G = 1024³ bytes), for example `--range 1G:512M`. The byte offset and length must align to the device logical sector size. Multiple `--range` arguments are allowed.
 
 ## Safety model
 
 Scanning and rewriting are separate opt-ins. `--scan` reads selected ranges and prints a histogram in 20 ms latency bins, counting successfully read chunks. Review that output, then use `--scan --rewrite --threshold-ms N` in a second run to write back chunks whose read time exceeds N milliseconds. The program cannot restore data that the device cannot read. Always have a verified backup before enabling writes.
 
-Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or decimal `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
+Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or binary `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
 
 ## Platform status
 

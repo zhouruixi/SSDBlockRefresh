@@ -45,9 +45,9 @@ static void usage() {
                  "  --scan                 Read selected ranges and report slow chunks\n"
                  "  --rewrite              Write back slow chunks (requires --scan and --threshold-ms)\n"
                  "  --threshold-ms N       In rewrite mode, refresh chunks slower than N milliseconds\n"
-                 "  --chunk-size SIZE      Read chunk size (default 1M; bytes or K/M/G suffix)\n"
+                 "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
-                 "  --range O:L            Byte range; decimal M/G suffixes; repeatable\n"
+                 "  --range O:L            Byte range; binary K/M/G suffixes; repeatable\n"
                  "  --help                 Show this help\n";
 }
 
@@ -56,7 +56,7 @@ static bool parse_size(std::string s, uint64_t& out) {
     uint64_t mul = 1;
     const char c = static_cast<char>(std::toupper(static_cast<unsigned char>(s.back())));
     if (c == 'K' || c == 'M' || c == 'G') {
-        mul = c == 'K' ? 1000ULL : (c == 'M' ? 1000000ULL : 1000000000ULL);
+        mul = c == 'K' ? 1024ULL : (c == 'M' ? 1024ULL * 1024ULL : 1024ULL * 1024ULL * 1024ULL);
         s.pop_back();
     }
     if (s.empty()) return false;
