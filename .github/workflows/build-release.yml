@@ -40,15 +40,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          cp build/ssd-refresh dist/ssd-refresh-linux-x64
-          chmod +x dist/ssd-refresh-linux-x64
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            suffix="$GITHUB_REF_NAME"
+          else
+            suffix="${GITHUB_SHA:0:7}"
+          fi
+          cp build/ssd-refresh "dist/ssd-refresh-linux-x64-${suffix}"
+          chmod +x "dist/ssd-refresh-linux-x64-${suffix}"
 
       - name: Stage Windows binary
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item build/Release/ssd-refresh.exe dist/ssd-refresh-windows-x64.exe
+          if ($env:GITHUB_EVENT_NAME -eq 'release') {
+            $suffix = $env:GITHUB_REF_NAME
+          } else {
+            $suffix = $env:GITHUB_SHA.Substring(0, 7)
+          }
+          Copy-Item build/Release/ssd-refresh.exe "dist/ssd-refresh-windows-x64-$suffix.exe"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

@@ -18,4 +18,4 @@ Linux uses direct block-device I/O and refuses mounted targets. Windows uses an 
 
 ## GitHub Actions builds
 
-The `Build and Release` workflow can be started from the repository's **Actions** tab with **Run workflow**. It builds Linux x64 and Windows x64 binaries and stores them as downloadable workflow artifacts for 14 days. Publishing a GitHub Release automatically builds both binaries and attaches `ssd-refresh-linux-x64` and `ssd-refresh-windows-x64.exe` to that release.
+The `Build and Release` workflow can be started from the repository's **Actions** tab with **Run workflow**. It builds Linux x64 and Windows x64 binaries and stores them as downloadable workflow artifacts for 14 days. Manual build filenames include the short commit ID, for example `ssd-refresh-linux-x64-a1b2c3d` and `ssd-refresh-windows-x64-a1b2c3d.exe`. Publishing a GitHub Release automatically builds both binaries and attaches versioned filenames based on the release tag, for example `ssd-refresh-linux-x64-v1.0.0` and `ssd-refresh-windows-x64-v1.0.0.exe`.
