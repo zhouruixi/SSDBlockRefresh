@@ -4,11 +4,11 @@ Offline raw-device scanner and selective LBA refresher for Linux and Windows PE.
 
 ## Range format
 
-Ranges are `OFFSET:LENGTH`, relative to the start of the physical device. `K`, `M`, and `G` suffixes use binary units (1K = 1024 bytes, 1M = 1024² bytes, 1G = 1024³ bytes), for example `--range 1G:512M`. The byte offset and length must align to the device logical sector size. Multiple `--range` arguments are allowed.
+Ranges are `START:END` byte positions, relative to the start of the physical device. The start is included and the end is excluded; for example, `--range 1G:2G` scans the 1 GiB region from 1 GiB up to (but not including) 2 GiB. `K`, `M`, and `G` suffixes use binary units (1K = 1024 bytes, 1M = 1024² bytes, 1G = 1024³ bytes). Both positions must align to the device logical sector size. Multiple `--range` arguments are allowed.
 
 ## Safety model
 
-The program scans selected ranges automatically and prints a histogram in 20 ms latency bins, counting successfully read chunks. If no `--range` is supplied, it prompts for one or more comma-separated ranges. It then prompts for a latency threshold, displays how many chunks exceed it, and waits for the user to type `YES` before writing. After confirmation it rereads each selected chunk, writes it back to the same LBA, and verifies it. The program cannot restore data that the device cannot read. Always have a verified backup before running it.
+The program scans selected ranges automatically and prints a histogram in 20 ms latency bins, counting successfully read chunks. If no `--range` is supplied, it prompts for one or more comma-separated `START:END` ranges. It then prompts for a latency threshold, displays how many chunks exceed it, and waits for the user to type `YES` before writing. After confirmation it rereads each selected chunk, writes it back to the same LBA, and verifies it. The program cannot restore data that the device cannot read. Always have a verified backup before running it.
 
 Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or binary `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
 

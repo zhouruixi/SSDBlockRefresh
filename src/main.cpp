@@ -40,13 +40,13 @@ struct Options {
 
 static void usage() {
     std::cout << "SSD Block Refresh (offline raw-device tool)\n"
-                 "Usage: ssd-refresh --device PATH [--range OFFSET:LENGTH] [options]\n"
+                 "Usage: ssd-refresh --device PATH [--range START:END] [options]\n"
                  "  Scans selected ranges, reports latency, then prompts before rewriting slow chunks\n"
                  "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
-                 "  --range O:L            Byte range; binary K/M/G suffixes; repeatable\n"
+                 "  --range S:E            Start-inclusive, end-exclusive byte positions; binary K/M/G; repeatable\n"
                  "                         If omitted, enter comma-separated ranges interactively\n"
-                 "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:512M --chunk-size 1M --log /mnt/usb/ssd-scan.csv\n"
+                 "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:2G --chunk-size 1M --log /mnt/usb/ssd-scan.csv\n"
                  "WinPE device path example: \\\\.\\PhysicalDrive1\n"
                  "  --help                 Show this help\n";
 }
@@ -78,11 +78,11 @@ static std::string trim(std::string s) {
 
 static Range parse_range(const std::string& spec) {
     const auto colon = spec.find(':');
-    uint64_t off = 0, len = 0;
-    if (colon == std::string::npos || !parse_size(spec.substr(0, colon), off) ||
-        !parse_size(spec.substr(colon + 1), len) || len == 0)
-        throw std::runtime_error("invalid range (expected OFFSET:LENGTH): " + spec);
-    return {off, len};
+    uint64_t start = 0, end = 0;
+    if (colon == std::string::npos || !parse_size(spec.substr(0, colon), start) ||
+        !parse_size(spec.substr(colon + 1), end) || end <= start)
+        throw std::runtime_error("invalid range (expected START:END with END > START): " + spec);
+    return {start, end - start};
 }
 
 static bool parse_args(int argc, char** argv, Options& o) {
@@ -101,7 +101,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     }
     if (o.device.empty()) throw std::runtime_error("--device is required");
     if (o.range_specs.empty()) {
-        std::cout << "Enter scan ranges as OFFSET:LENGTH (binary K/M/G units), comma-separated for multiple ranges: ";
+        std::cout << "Enter scan ranges as START:END (end-exclusive, binary K/M/G units), comma-separated for multiple ranges: ";
         std::string input;
         if (!std::getline(std::cin, input) || trim(input).empty()) throw std::runtime_error("at least one scan range is required");
         std::stringstream ss(input);
