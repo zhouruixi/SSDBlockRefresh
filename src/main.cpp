@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -83,6 +84,14 @@ static Range parse_range(const std::string& spec) {
         !parse_size(spec.substr(colon + 1), end) || end <= start)
         throw std::runtime_error("invalid range (expected START:END with END > START): " + spec);
     return {start, end - start};
+}
+
+static void show_progress(const char* label, uint64_t done, uint64_t total) {
+    constexpr size_t width = 32;
+    const double fraction = total == 0 ? 1.0 : std::min(1.0, static_cast<double>(done) / static_cast<double>(total));
+    const size_t filled = static_cast<size_t>(fraction * width);
+    std::cout << '\r' << label << " [" << std::string(filled, '#') << std::string(width - filled, '-') << "] "
+              << std::setw(3) << static_cast<int>(fraction * 100.0) << "% " << done << '/' << total << " bytes" << std::flush;
 }
 
 static bool parse_args(int argc, char** argv, Options& o) {
@@ -198,9 +207,13 @@ int main(int argc, char** argv) {
         if (!dev.open_device(o.device)) throw std::runtime_error("cannot open/query device or device is mounted");
         if (o.chunk_size == 0 || o.chunk_size % dev.sector != 0)
             throw std::runtime_error("chunk size must be a positive multiple of the device logical sector size");
+        uint64_t total_scan = 0;
         for (const auto& r : o.ranges) {
             if (r.offset % dev.sector || r.length % dev.sector || r.offset > dev.size || r.length > dev.size - r.offset)
                 throw std::runtime_error("range must be sector-aligned and fully within device capacity");
+            if (r.length > std::numeric_limits<uint64_t>::max() - total_scan)
+                throw std::runtime_error("total scan size overflows");
+            total_scan += r.length;
         }
         std::ofstream log;
         if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified\n"; }
@@ -234,13 +247,18 @@ int main(int argc, char** argv) {
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = dev.read_at(off, raw, n);
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                if (!ok) { ++read_errors; std::cerr << "READ_ERROR offset=" << off << " length=" << n << "\n"; if (log) log << off << ',' << n << ',' << ms << ",error,0,0\n"; off += n; continue; }
+                if (!ok) {
+                    ++read_errors;
+                    std::cerr << "\nREAD_ERROR offset=" << off << " length=" << n << "\n";
+                    if (log) log << off << ',' << n << ',' << ms << ",error,0,0\n";
+                    off += n; scanned += n; show_progress("Scan   ", scanned, total_scan); continue;
+                }
                 ++success_chunks;
                 const uint64_t bucket = static_cast<uint64_t>(ms / 20.0);
                 ++histogram[bucket];
                 chunks.push_back({off, n, ms});
                 if (log) log << off << ',' << n << ',' << ms << ",0,0,0\n";
-                off += n; scanned += n;
+                off += n; scanned += n; show_progress("Scan   ", scanned, total_scan);
             }
         }
         std::cout << "\nRead latency histogram (20 ms bins; successful chunks):\n";
@@ -269,6 +287,10 @@ int main(int argc, char** argv) {
             std::string confirm;
             std::getline(std::cin, confirm);
             if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
+            uint64_t total_rewrite = 0;
+            for (const SlowChunk* c : selected) total_rewrite += c->length;
+            uint64_t rewritten = 0;
+            uint64_t write_failures = 0, verify_failures = 0;
             for (const SlowChunk* c : selected) {
                 bool written = false, verified = false;
                 if (dev.read_at(c->offset, raw, c->length)) {
@@ -276,10 +298,14 @@ int main(int argc, char** argv) {
                     if (written && dev.read_at(c->offset, verify, c->length))
                         verified = std::memcmp(raw, verify, c->length) == 0;
                 }
-                std::cout << "REFRESH offset=" << c->offset << " length=" << c->length
-                          << " written=" << written << " verified=" << verified << "\n";
+                if (!written) ++write_failures;
+                else if (!verified) ++verify_failures;
                 if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified << '\n';
+                rewritten += c->length;
+                show_progress("Rewrite", rewritten, total_rewrite);
             }
+            std::cout << "\nRewrite complete: " << selected.size() << " chunks; write failures: "
+                      << write_failures << "; verification failures: " << verify_failures << ".\n";
         }
         free_buffer();
         return 0;
