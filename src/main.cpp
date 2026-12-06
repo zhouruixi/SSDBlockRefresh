@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -29,25 +30,24 @@
 #endif
 
 struct Range { uint64_t offset; uint64_t length; };
+struct SlowChunk { uint64_t offset; size_t length; double read_ms; };
 struct Options {
     std::string device, log_path;
     std::vector<std::string> range_specs;
     std::vector<Range> ranges;
-    bool scan = false, rewrite = false;
-    double threshold_ms = 50.0;
-    bool threshold_set = false;
     uint64_t chunk_size = 1024 * 1024;
 };
 
 static void usage() {
     std::cout << "SSD Block Refresh (offline raw-device tool)\n"
-                 "Usage: ssd-refresh --device PATH --range OFFSET:LENGTH [options]\n"
-                 "  --scan                 Read selected ranges and report slow chunks\n"
-                 "  --rewrite              Write back slow chunks (requires --scan and --threshold-ms)\n"
-                 "  --threshold-ms N       In rewrite mode, refresh chunks slower than N milliseconds\n"
+                 "Usage: ssd-refresh --device PATH [--range OFFSET:LENGTH] [options]\n"
+                 "  Scans selected ranges, reports latency, then prompts before rewriting slow chunks\n"
                  "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
                  "  --range O:L            Byte range; binary K/M/G suffixes; repeatable\n"
+                 "                         If omitted, enter comma-separated ranges interactively\n"
+                 "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:512M --chunk-size 1M --log /mnt/usb/ssd-scan.csv\n"
+                 "WinPE device path example: \\\\.\\PhysicalDrive1\n"
                  "  --help                 Show this help\n";
 }
 
@@ -69,32 +69,46 @@ static bool parse_size(std::string s, uint64_t& out) {
     } catch (...) { return false; }
 }
 
+static std::string trim(std::string s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+static Range parse_range(const std::string& spec) {
+    const auto colon = spec.find(':');
+    uint64_t off = 0, len = 0;
+    if (colon == std::string::npos || !parse_size(spec.substr(0, colon), off) ||
+        !parse_size(spec.substr(colon + 1), len) || len == 0)
+        throw std::runtime_error("invalid range (expected OFFSET:LENGTH): " + spec);
+    return {off, len};
+}
+
 static bool parse_args(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") { usage(); return false; }
-        if (a == "--scan") o.scan = true;
-        else if (a == "--rewrite") o.rewrite = true;
-        else if (a == "--device" || a == "--range" || a == "--threshold-ms" || a == "--chunk-size" || a == "--log") {
+        if (a == "--device" || a == "--range" || a == "--chunk-size" || a == "--log") {
             if (++i >= argc) throw std::runtime_error("missing value for " + a);
             if (a == "--device") o.device = argv[i];
             else if (a == "--range") o.range_specs.emplace_back(argv[i]);
             else if (a == "--log") o.log_path = argv[i];
             else if (a == "--chunk-size") {
                 if (!parse_size(argv[i], o.chunk_size)) throw std::runtime_error("invalid chunk size");
-            } else { o.threshold_ms = std::stod(argv[i]); o.threshold_set = true; }
+            }
         } else throw std::runtime_error("unknown option: " + a);
     }
-    if (o.device.empty() || o.range_specs.empty()) throw std::runtime_error("--device and at least one --range are required");
-    if (!o.scan) throw std::runtime_error("--scan must be explicitly specified");
-    if (o.rewrite && !o.threshold_set) throw std::runtime_error("--rewrite requires an explicit --threshold-ms N");
-    if (o.threshold_ms <= 0) throw std::runtime_error("threshold must be positive");
-    for (const auto& spec : o.range_specs) {
-        const auto colon = spec.find(':');
-        uint64_t off = 0, len = 0;
-        if (colon == std::string::npos || !parse_size(spec.substr(0, colon), off) || !parse_size(spec.substr(colon + 1), len) || len == 0)
-            throw std::runtime_error("invalid range (expected OFFSET:LENGTH): " + spec);
-        o.ranges.push_back({off, len});
+    if (o.device.empty()) throw std::runtime_error("--device is required");
+    if (o.range_specs.empty()) {
+        std::cout << "Enter scan ranges as OFFSET:LENGTH (binary K/M/G units), comma-separated for multiple ranges: ";
+        std::string input;
+        if (!std::getline(std::cin, input) || trim(input).empty()) throw std::runtime_error("at least one scan range is required");
+        std::stringstream ss(input);
+        std::string spec;
+        while (std::getline(ss, spec, ',')) o.ranges.push_back(parse_range(trim(spec)));
+    } else {
+        for (const auto& spec : o.range_specs) o.ranges.push_back(parse_range(spec));
     }
     return true;
 }
@@ -188,32 +202,32 @@ int main(int argc, char** argv) {
             if (r.offset % dev.sector || r.length % dev.sector || r.offset > dev.size || r.length > dev.size - r.offset)
                 throw std::runtime_error("range must be sector-aligned and fully within device capacity");
         }
-        if (o.rewrite) {
-            std::cerr << "WARNING: raw device writes enabled for the explicitly selected ranges. Ensure a verified backup exists.\n";
-            std::cerr << "Type the exact device path to continue: ";
-            std::string confirm; std::getline(std::cin, confirm);
-            if (confirm != o.device) throw std::runtime_error("confirmation did not match; no writes performed");
-        }
         std::ofstream log;
         if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified\n"; }
         if (o.chunk_size > std::numeric_limits<size_t>::max()) throw std::runtime_error("chunk size is too large for this platform");
         const size_t io_chunk = static_cast<size_t>(o.chunk_size);
         void* raw = nullptr;
+        void* verify = nullptr;
 #ifdef _WIN32
         raw = VirtualAlloc(nullptr, io_chunk + dev.alignment, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        verify = VirtualAlloc(nullptr, io_chunk + dev.alignment, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 #else
         if (posix_memalign(&raw, dev.alignment, io_chunk + dev.alignment) != 0) raw = nullptr;
+        if (posix_memalign(&verify, dev.alignment, io_chunk + dev.alignment) != 0) verify = nullptr;
 #endif
-        if (!raw) throw std::runtime_error("aligned buffer allocation failed");
+        if (!raw || !verify) throw std::runtime_error("aligned buffer allocation failed");
         auto free_buffer = [&]() {
 #ifdef _WIN32
             VirtualFree(raw, 0, MEM_RELEASE);
+            VirtualFree(verify, 0, MEM_RELEASE);
 #else
             free(raw);
+            free(verify);
 #endif
         };
         uint64_t scanned = 0, success_chunks = 0, read_errors = 0;
         std::map<uint64_t, uint64_t> histogram;
+        std::vector<SlowChunk> chunks;
         for (const auto& r : o.ranges) {
             for (uint64_t off = r.offset; off < r.offset + r.length;) {
                 const size_t n = static_cast<size_t>(std::min<uint64_t>(io_chunk, r.offset + r.length - off));
@@ -224,30 +238,50 @@ int main(int argc, char** argv) {
                 ++success_chunks;
                 const uint64_t bucket = static_cast<uint64_t>(ms / 20.0);
                 ++histogram[bucket];
-                const bool slow = o.rewrite && ms > o.threshold_ms;
-                bool written = false, verified = false;
-                if (slow) std::cout << "SLOW offset=" << off << " length=" << n << " read_ms=" << ms << "\n";
-                if (slow && o.rewrite) {
-                    written = dev.write_at(off, raw, n);
-                    if (written) {
-                        std::vector<unsigned char> check(n);
-                        if (dev.read_at(off, check.data(), n)) verified = std::memcmp(raw, check.data(), n) == 0;
-                    }
-                    std::cout << "REFRESH offset=" << off << " written=" << written << " verified=" << verified << "\n";
-                }
-                if (log) log << off << ',' << n << ',' << ms << ',' << (slow ? 1 : 0) << ',' << written << ',' << verified << '\n';
+                chunks.push_back({off, n, ms});
+                if (log) log << off << ',' << n << ',' << ms << ",0,0,0\n";
                 off += n; scanned += n;
             }
         }
-        free_buffer();
         std::cout << "\nRead latency histogram (20 ms bins; successful chunks):\n";
         for (const auto& entry : histogram) {
             const uint64_t lower = entry.first * 20;
             std::cout << '[' << lower << ',' << lower + 20 << ") ms: " << entry.second << " chunks\n";
         }
         std::cout << "Successful chunks: " << success_chunks << "; read errors: " << read_errors << ".\n";
-        if (o.rewrite) std::cout << "Rewrite cutoff: > " << o.threshold_ms << " ms.\n";
         std::cout << "Done. Scanned " << scanned << " bytes.\n";
+        {
+            std::cout << "Enter rewrite threshold in milliseconds (chunks slower than this are candidates): ";
+            std::string input;
+            std::getline(std::cin, input);
+            size_t used = 0;
+            double threshold = 0;
+            try { threshold = std::stod(input, &used); } catch (...) { free_buffer(); throw std::runtime_error("invalid threshold; no writes performed"); }
+            if (used != input.size() || !std::isfinite(threshold) || threshold < 0) { free_buffer(); throw std::runtime_error("threshold must be a non-negative number; no writes performed"); }
+            std::vector<const SlowChunk*> selected;
+            for (const auto& c : chunks) if (c.read_ms > threshold) selected.push_back(&c);
+            if (selected.empty()) {
+                std::cout << "No successfully read chunks exceed the threshold; nothing to rewrite.\n";
+                free_buffer();
+                return 0;
+            }
+            std::cout << selected.size() << " chunks exceed " << threshold << " ms. Rewrite them? Type YES to continue: ";
+            std::string confirm;
+            std::getline(std::cin, confirm);
+            if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
+            for (const SlowChunk* c : selected) {
+                bool written = false, verified = false;
+                if (dev.read_at(c->offset, raw, c->length)) {
+                    written = dev.write_at(c->offset, raw, c->length);
+                    if (written && dev.read_at(c->offset, verify, c->length))
+                        verified = std::memcmp(raw, verify, c->length) == 0;
+                }
+                std::cout << "REFRESH offset=" << c->offset << " length=" << c->length
+                          << " written=" << written << " verified=" << verified << "\n";
+                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified << '\n';
+            }
+        }
+        free_buffer();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";

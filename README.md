@@ -8,7 +8,7 @@ Ranges are `OFFSET:LENGTH`, relative to the start of the physical device. `K`, `
 
 ## Safety model
 
-Scanning and rewriting are separate opt-ins. `--scan` reads selected ranges and prints a histogram in 20 ms latency bins, counting successfully read chunks. Review that output, then use `--scan --rewrite --threshold-ms N` in a second run to write back chunks whose read time exceeds N milliseconds. The program cannot restore data that the device cannot read. Always have a verified backup before enabling writes.
+The program scans selected ranges automatically and prints a histogram in 20 ms latency bins, counting successfully read chunks. If no `--range` is supplied, it prompts for one or more comma-separated ranges. It then prompts for a latency threshold, displays how many chunks exceed it, and waits for the user to type `YES` before writing. After confirmation it rereads each selected chunk, writes it back to the same LBA, and verifies it. The program cannot restore data that the device cannot read. Always have a verified backup before running it.
 
 Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or binary `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
 
