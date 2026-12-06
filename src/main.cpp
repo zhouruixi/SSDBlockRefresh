@@ -30,7 +30,7 @@
 #include <unistd.h>
 #endif
 
-struct Range { uint64_t offset; uint64_t length; };
+struct Range { uint64_t offset; uint64_t length; bool to_device_end = false; };
 struct SlowChunk { uint64_t offset; size_t length; double read_ms; };
 struct Options {
     std::string device, log_path;
@@ -46,6 +46,7 @@ static void usage() {
                  "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
                  "  --range S:E            Start-inclusive, end-exclusive byte positions; binary K/M/G; repeatable\n"
+                 "                         S: scans from S to device end; :E scans from device start to E\n"
                  "                         If omitted, enter comma-separated ranges interactively\n"
                  "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:2G --chunk-size 1M --log /mnt/usb/ssd-scan.csv\n"
                  "WinPE device path example: \\\\.\\PhysicalDrive1\n"
@@ -79,11 +80,15 @@ static std::string trim(std::string s) {
 
 static Range parse_range(const std::string& spec) {
     const auto colon = spec.find(':');
+    if (colon == std::string::npos) throw std::runtime_error("invalid range (expected START:END): " + spec);
+    const std::string start_text = trim(spec.substr(0, colon));
+    const std::string end_text = trim(spec.substr(colon + 1));
+    if (start_text.empty() && end_text.empty()) throw std::runtime_error("range must specify a start or end: " + spec);
     uint64_t start = 0, end = 0;
-    if (colon == std::string::npos || !parse_size(spec.substr(0, colon), start) ||
-        !parse_size(spec.substr(colon + 1), end) || end <= start)
-        throw std::runtime_error("invalid range (expected START:END with END > START): " + spec);
-    return {start, end - start};
+    if (!start_text.empty() && !parse_size(start_text, start)) throw std::runtime_error("invalid range start: " + spec);
+    if (end_text.empty()) return {start, 0, true};
+    if (!parse_size(end_text, end) || end <= start) throw std::runtime_error("invalid range end (must be greater than start): " + spec);
+    return {start, end - start, false};
 }
 
 static void show_progress(const char* label, uint64_t done, uint64_t total) {
@@ -208,7 +213,11 @@ int main(int argc, char** argv) {
         if (o.chunk_size == 0 || o.chunk_size % dev.sector != 0)
             throw std::runtime_error("chunk size must be a positive multiple of the device logical sector size");
         uint64_t total_scan = 0;
-        for (const auto& r : o.ranges) {
+        for (auto& r : o.ranges) {
+            if (r.to_device_end) {
+                if (r.offset >= dev.size) throw std::runtime_error("range start must be before device end");
+                r.length = dev.size - r.offset;
+            }
             if (r.offset % dev.sector || r.length % dev.sector || r.offset > dev.size || r.length > dev.size - r.offset)
                 throw std::runtime_error("range must be sector-aligned and fully within device capacity");
             if (r.length > std::numeric_limits<uint64_t>::max() - total_scan)

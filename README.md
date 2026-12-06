@@ -4,7 +4,7 @@ Offline raw-device scanner and selective LBA refresher for Linux and Windows PE.
 
 ## Range format
 
-Ranges are `START:END` byte positions, relative to the start of the physical device. The start is included and the end is excluded; for example, `--range 1G:2G` scans the 1 GiB region from 1 GiB up to (but not including) 2 GiB. `K`, `M`, and `G` suffixes use binary units (1K = 1024 bytes, 1M = 1024² bytes, 1G = 1024³ bytes). Both positions must align to the device logical sector size. Multiple `--range` arguments are allowed.
+Ranges use `START:END` byte positions, relative to the start of the physical device. The start is included and the end is excluded; for example, `--range 1G:2G` scans from 1 GiB up to (but not including) 2 GiB. `--range 1G:` scans from 1 GiB to the device end, while `--range :2G` scans from the device start to 2 GiB (exclusive). `K`, `M`, and `G` suffixes use binary units (1K = 1024 bytes, 1M = 1024² bytes, 1G = 1024³ bytes). Specified positions must align to the device logical sector size. Multiple `--range` arguments are allowed.
 
 ## Safety model
 
