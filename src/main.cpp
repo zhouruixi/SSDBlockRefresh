@@ -248,8 +248,8 @@ int main(int argc, char** argv) {
 #endif
         };
         uint64_t scanned = 0, success_chunks = 0, read_errors = 0;
-        std::map<uint64_t, uint64_t> histogram;
         std::vector<SlowChunk> chunks;
+        std::vector<double> read_latencies;
         for (const auto& r : o.ranges) {
             for (uint64_t off = r.offset; off < r.offset + r.length;) {
                 const size_t n = static_cast<size_t>(std::min<uint64_t>(io_chunk, r.offset + r.length - off));
@@ -263,18 +263,26 @@ int main(int argc, char** argv) {
                     off += n; scanned += n; show_progress("Scan   ", scanned, total_scan); continue;
                 }
                 ++success_chunks;
-                const uint64_t bucket = static_cast<uint64_t>(ms / 20.0);
-                ++histogram[bucket];
                 chunks.push_back({off, n, ms});
+                read_latencies.push_back(ms);
                 if (log) log << off << ',' << n << ',' << ms << ",0,0,0\n";
                 off += n; scanned += n; show_progress("Scan   ", scanned, total_scan);
             }
         }
-        std::cout << "\nRead latency histogram (20 ms bins; successful chunks):\n";
-        for (const auto& entry : histogram) {
-            const uint64_t lower = entry.first * 20;
-            std::cout << '[' << lower << ',' << lower + 20 << ") ms: " << entry.second << " chunks\n";
+        uint64_t bin_ms = 20;
+        std::map<uint64_t, uint64_t> histogram;
+        for (;;) {
+            histogram.clear();
+            for (double ms : read_latencies) ++histogram[static_cast<uint64_t>(ms / static_cast<double>(bin_ms))];
+            if (histogram.size() >= 10 || bin_ms == 1) break;
+            --bin_ms;
         }
+        std::cout << "\nRead latency histogram (" << bin_ms << " ms bins; successful chunks):\n";
+        for (const auto& entry : histogram) {
+            const uint64_t lower = entry.first * bin_ms;
+            std::cout << '[' << lower << ',' << lower + bin_ms << ") ms: " << entry.second << " chunks\n";
+        }
+        if (histogram.size() < 10) std::cout << "Only " << histogram.size() << " populated bins are possible at the 1 ms minimum.\n";
         std::cout << "Successful chunks: " << success_chunks << "; read errors: " << read_errors << ".\n";
         std::cout << "Done. Scanned " << scanned << " bytes.\n";
         {
