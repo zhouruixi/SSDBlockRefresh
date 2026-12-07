@@ -138,6 +138,8 @@ struct Device {
     size_t alignment = 4096;
     std::string last_write_stage;
     uint32_t last_write_error = 0;
+    std::string last_read_stage;
+    uint32_t last_read_error = 0;
     ~Device() {
 #ifdef _WIN32
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -183,13 +185,26 @@ struct Device {
         return true;
     }
     bool read_at(uint64_t off, void* buf, size_t len) {
+        last_read_stage.clear();
+        last_read_error = 0;
 #ifdef _WIN32
         LARGE_INTEGER pos{}; pos.QuadPart = static_cast<LONGLONG>(off);
-        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return false;
-        DWORD n = 0; return ReadFile(h, buf, static_cast<DWORD>(len), &n, nullptr) && n == len;
+        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+            last_read_stage = "SetFilePointerEx"; last_read_error = GetLastError(); return false;
+        }
+        DWORD n = 0;
+        if (!ReadFile(h, buf, static_cast<DWORD>(len), &n, nullptr)) {
+            last_read_stage = "ReadFile"; last_read_error = GetLastError(); return false;
+        }
+        if (n != len) { last_read_stage = "ReadFile(short read)"; last_read_error = ERROR_READ_FAULT; return false; }
+        return true;
 #else
         size_t done = 0;
-        while (done < len) { ssize_t n = pread(fd, static_cast<char*>(buf) + done, len - done, static_cast<off_t>(off + done)); if (n <= 0) return false; done += static_cast<size_t>(n); }
+        while (done < len) {
+            ssize_t n = pread(fd, static_cast<char*>(buf) + done, len - done, static_cast<off_t>(off + done));
+            if (n <= 0) { last_read_stage = "pread"; last_read_error = static_cast<uint32_t>(errno); return false; }
+            done += static_cast<size_t>(n);
+        }
         return true;
 #endif
     }
@@ -335,29 +350,43 @@ int main(int argc, char** argv) {
             if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
             uint64_t total_rewrite = 0;
             for (const SlowChunk* c : selected) total_rewrite += c->length;
-            uint64_t rewritten = 0;
-            uint64_t write_failures = 0, verify_failures = 0;
-            for (const SlowChunk* c : selected) {
-                bool written = false, verified = false;
-                if (dev.read_at(c->offset, raw, c->length)) {
-                    written = dev.write_at(c->offset, raw, c->length);
-                    if (written && dev.read_at(c->offset, verify, c->length))
-                        verified = std::memcmp(raw, verify, c->length) == 0;
+            uint64_t rewritten = 0, retries = 0;
+            size_t index = 0;
+            bool aborted = false;
+            while (index < selected.size()) {
+                const SlowChunk* c = selected[index];
+                bool source_read = dev.read_at(c->offset, raw, c->length);
+                bool written = source_read && dev.write_at(c->offset, raw, c->length);
+                bool verify_read = written && dev.read_at(c->offset, verify, c->length);
+                bool verified = verify_read && std::memcmp(raw, verify, c->length) == 0;
+                if (!source_read || !written || !verify_read || !verified) {
+                    std::string stage;
+                    uint32_t error_code = 0;
+                    if (!source_read) { stage = dev.last_read_stage; error_code = dev.last_read_error; }
+                    else if (!written) { stage = dev.last_write_stage; error_code = dev.last_write_error; }
+                    else if (!verify_read) { stage = "verify/" + dev.last_read_stage; error_code = dev.last_read_error; }
+                    else stage = "verify/data_mismatch";
+                    std::cerr << "CHUNK_FAILURE offset=" << c->offset << " length=" << c->length
+                              << " stage=" << stage << " error_code=" << error_code << "\n";
+                    if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified
+                                 << ',' << stage << ',' << error_code << '\n';
+                    std::cout << "Retry this chunk and continue from it? [y/N]: " << std::flush;
+                    std::string answer;
+                    std::getline(std::cin, answer);
+                    if (!answer.empty() && (answer[0] == 'y' || answer[0] == 'Y')) {
+                        ++retries;
+                        continue;
+                    }
+                    aborted = true;
+                    break;
                 }
-                if (!written) {
-                    std::cerr << "WRITE_FAILURE offset=" << c->offset << " length=" << c->length
-                              << " stage=" << (dev.last_write_stage.empty() ? "source_read" : dev.last_write_stage)
-                              << " error_code=" << dev.last_write_error << "\n";
-                }
-                if (!written) ++write_failures;
-                else if (!verified) ++verify_failures;
-                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified
-                             << ',' << dev.last_write_stage << ',' << dev.last_write_error << '\n';
+                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1,1,1,,0\n";
                 rewritten += c->length;
+                ++index;
                 show_progress("Rewrite", rewritten, total_rewrite);
             }
-            std::cout << "\nRewrite complete: " << selected.size() << " chunks; write failures: "
-                      << write_failures << "; verification failures: " << verify_failures << ".\n";
+            std::cout << "\nRewrite " << (aborted ? "stopped" : "complete") << ": " << index << '/' << selected.size()
+                      << " chunks verified; retries: " << retries << ".\n";
         }
         free_buffer();
         return 0;
