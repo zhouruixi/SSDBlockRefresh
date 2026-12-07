@@ -10,7 +10,7 @@ Ranges use `START:END` byte positions, relative to the start of the physical dev
 
 The program scans selected ranges automatically and shows a scan progress bar. It then prints a histogram of successfully read chunks. The bin width starts at 20 ms and is reduced as needed, down to 1 ms, to produce at least 10 populated bins when the measured latencies allow it. If no `--range` is supplied, it prompts for one or more comma-separated `START:END` ranges. It then prompts for a latency threshold, displays how many chunks exceed it, and waits for the user to type `YES` before writing. After confirmation it shows a rewrite progress bar while rereading each selected chunk, writing it back to the same LBA, and verifying it. The program cannot restore data that the device cannot read. Always have a verified backup before running it.
 
-Logs are off by default. `--log PATH` opts into a report on a different, writable medium. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or binary `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
+Logs are off by default. `--log PATH` opts into a report on a different, writable medium; rewrite records include the failed write stage and OS error code. This first version does not resume interrupted operations. `--chunk-size SIZE` changes the read and histogram unit; it defaults to 1 MiB and must be a multiple of the device logical sector size. Sizes accept bytes or binary `K`, `M`, and `G` suffixes, for example `--chunk-size 256K`.
 
 ## Platform status
 

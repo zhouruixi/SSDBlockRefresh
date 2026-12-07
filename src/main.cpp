@@ -136,6 +136,8 @@ struct Device {
     uint64_t size = 0;
     uint32_t sector = 512;
     size_t alignment = 4096;
+    std::string last_write_stage;
+    uint32_t last_write_error = 0;
     ~Device() {
 #ifdef _WIN32
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -192,14 +194,41 @@ struct Device {
 #endif
     }
     bool write_at(uint64_t off, const void* buf, size_t len) {
+        last_write_stage.clear();
+        last_write_error = 0;
 #ifdef _WIN32
         LARGE_INTEGER pos{}; pos.QuadPart = static_cast<LONGLONG>(off);
-        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return false;
-        DWORD n = 0; return WriteFile(h, buf, static_cast<DWORD>(len), &n, nullptr) && n == len && FlushFileBuffers(h);
+        if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+            last_write_stage = "SetFilePointerEx";
+            last_write_error = GetLastError();
+            return false;
+        }
+        DWORD n = 0;
+        if (!WriteFile(h, buf, static_cast<DWORD>(len), &n, nullptr)) {
+            last_write_stage = "WriteFile";
+            last_write_error = GetLastError();
+            return false;
+        }
+        if (n != len) {
+            last_write_stage = "WriteFile(short write)";
+            last_write_error = ERROR_WRITE_FAULT;
+            return false;
+        }
+        if (!FlushFileBuffers(h)) {
+            last_write_stage = "FlushFileBuffers";
+            last_write_error = GetLastError();
+            return false;
+        }
+        return true;
 #else
         size_t done = 0;
-        while (done < len) { ssize_t n = pwrite(fd, static_cast<const char*>(buf) + done, len - done, static_cast<off_t>(off + done)); if (n <= 0) return false; done += static_cast<size_t>(n); }
-        return fsync(fd) == 0;
+        while (done < len) {
+            ssize_t n = pwrite(fd, static_cast<const char*>(buf) + done, len - done, static_cast<off_t>(off + done));
+            if (n <= 0) { last_write_stage = "pwrite"; last_write_error = static_cast<uint32_t>(errno); return false; }
+            done += static_cast<size_t>(n);
+        }
+        if (fsync(fd) != 0) { last_write_stage = "fsync"; last_write_error = static_cast<uint32_t>(errno); return false; }
+        return true;
 #endif
     }
 };
@@ -225,7 +254,7 @@ int main(int argc, char** argv) {
             total_scan += r.length;
         }
         std::ofstream log;
-        if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified\n"; }
+        if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified,write_stage,write_error_code\n"; }
         if (o.chunk_size > std::numeric_limits<size_t>::max()) throw std::runtime_error("chunk size is too large for this platform");
         const size_t io_chunk = static_cast<size_t>(o.chunk_size);
         void* raw = nullptr;
@@ -259,13 +288,13 @@ int main(int argc, char** argv) {
                 if (!ok) {
                     ++read_errors;
                     std::cerr << "\nREAD_ERROR offset=" << off << " length=" << n << "\n";
-                    if (log) log << off << ',' << n << ',' << ms << ",error,0,0\n";
+                    if (log) log << off << ',' << n << ',' << ms << ",error,0,0,,0\n";
                     off += n; scanned += n; show_progress("Scan   ", scanned, total_scan); continue;
                 }
                 ++success_chunks;
                 chunks.push_back({off, n, ms});
                 read_latencies.push_back(ms);
-                if (log) log << off << ',' << n << ',' << ms << ",0,0,0\n";
+                if (log) log << off << ',' << n << ',' << ms << ",0,0,0,,0\n";
                 off += n; scanned += n; show_progress("Scan   ", scanned, total_scan);
             }
         }
@@ -315,9 +344,15 @@ int main(int argc, char** argv) {
                     if (written && dev.read_at(c->offset, verify, c->length))
                         verified = std::memcmp(raw, verify, c->length) == 0;
                 }
+                if (!written) {
+                    std::cerr << "WRITE_FAILURE offset=" << c->offset << " length=" << c->length
+                              << " stage=" << (dev.last_write_stage.empty() ? "source_read" : dev.last_write_stage)
+                              << " error_code=" << dev.last_write_error << "\n";
+                }
                 if (!written) ++write_failures;
                 else if (!verified) ++verify_failures;
-                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified << '\n';
+                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified
+                             << ',' << dev.last_write_stage << ',' << dev.last_write_error << '\n';
                 rewritten += c->length;
                 show_progress("Rewrite", rewritten, total_rewrite);
             }
