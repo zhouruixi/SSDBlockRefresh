@@ -37,18 +37,21 @@ struct Options {
     std::vector<std::string> range_specs;
     std::vector<Range> ranges;
     uint64_t chunk_size = 1024 * 1024;
+    bool immediate_rewrite = false;
+    double immediate_threshold_ms = 0;
 };
 
 static void usage() {
     std::cout << "SSD Block Refresh (offline raw-device tool)\n"
                  "Usage: ssd-refresh --device PATH [--range START:END] [options]\n"
-                 "  Scans selected ranges, reports latency, then prompts before rewriting slow chunks\n"
+                 "  Scans selected ranges and reports latency; asks before deferred rewriting\n"
                  "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
+                 "  --immediate-rewrite-ms N  Confirm once, then rewrite each scanned chunk slower than N ms immediately\n"
                  "  --range S:E            Start-inclusive, end-exclusive byte positions; binary K/M/G; repeatable\n"
                  "                         S: scans from S to device end; :E scans from device start to E\n"
                  "                         If omitted, enter comma-separated ranges interactively\n"
-                 "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:2G --chunk-size 1M --log /mnt/usb/ssd-scan.csv\n"
+                 "Example (Linux): ssd-refresh --device /dev/nvme0n1 --range 1G:2G --chunk-size 1M --immediate-rewrite-ms 100 --log /mnt/usb/ssd-scan.csv\n"
                  "WinPE device path example: \\\\.\\PhysicalDrive1\n"
                  "  --help                 Show this help\n";
 }
@@ -103,13 +106,20 @@ static bool parse_args(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") { usage(); return false; }
-        if (a == "--device" || a == "--range" || a == "--chunk-size" || a == "--log") {
+        if (a == "--device" || a == "--range" || a == "--chunk-size" || a == "--log" || a == "--immediate-rewrite-ms") {
             if (++i >= argc) throw std::runtime_error("missing value for " + a);
             if (a == "--device") o.device = argv[i];
             else if (a == "--range") o.range_specs.emplace_back(argv[i]);
             else if (a == "--log") o.log_path = argv[i];
             else if (a == "--chunk-size") {
                 if (!parse_size(argv[i], o.chunk_size)) throw std::runtime_error("invalid chunk size");
+            } else if (a == "--immediate-rewrite-ms") {
+                size_t used = 0;
+                try { o.immediate_threshold_ms = std::stod(argv[i], &used); }
+                catch (...) { throw std::runtime_error("invalid immediate rewrite threshold"); }
+                if (used != std::string(argv[i]).size() || !std::isfinite(o.immediate_threshold_ms) || o.immediate_threshold_ms < 0)
+                    throw std::runtime_error("immediate rewrite threshold must be a non-negative number");
+                o.immediate_rewrite = true;
             }
         } else throw std::runtime_error("unknown option: " + a);
     }
@@ -268,6 +278,14 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("total scan size overflows");
             total_scan += r.length;
         }
+        if (o.immediate_rewrite) {
+            std::cout << "WARNING: immediate rewrite mode will write each successfully read chunk slower than "
+                      << o.immediate_threshold_ms << " ms during scanning of " << o.device
+                      << ". Ensure the target is offline and backed up.\nType YES to continue: " << std::flush;
+            std::string confirm;
+            std::getline(std::cin, confirm);
+            if (confirm != "YES") { std::cout << "Scan cancelled.\n"; return 0; }
+        }
         std::ofstream log;
         if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified,write_stage,write_error_code\n"; }
         if (o.chunk_size > std::numeric_limits<size_t>::max()) throw std::runtime_error("chunk size is too large for this platform");
@@ -291,11 +309,42 @@ int main(int argc, char** argv) {
             free(verify);
 #endif
         };
+        uint64_t retries = 0;
+        auto rewrite_one = [&](const SlowChunk& c, bool use_scanned_data) {
+            for (;;) {
+                // Immediate mode can write the data already read into raw during the scan.
+                const bool source_read = use_scanned_data || dev.read_at(c.offset, raw, c.length);
+                const bool written = source_read && dev.write_at(c.offset, raw, c.length);
+                const bool verify_read = written && dev.read_at(c.offset, verify, c.length);
+                const bool verified = verify_read && std::memcmp(raw, verify, c.length) == 0;
+                if (source_read && written && verified) {
+                    if (log) log << c.offset << ',' << c.length << ',' << c.read_ms << ",1,1,1,,0\n";
+                    return true;
+                }
+                std::string stage;
+                uint32_t error_code = 0;
+                if (!source_read) { stage = dev.last_read_stage; error_code = dev.last_read_error; }
+                else if (!written) { stage = dev.last_write_stage; error_code = dev.last_write_error; }
+                else if (!verify_read) { stage = "verify/" + dev.last_read_stage; error_code = dev.last_read_error; }
+                else stage = "verify/data_mismatch";
+                std::cerr << "CHUNK_FAILURE offset=" << c.offset << " length=" << c.length
+                          << " stage=" << stage << " error_code=" << error_code << "\n";
+                if (log) log << c.offset << ',' << c.length << ',' << c.read_ms << ",1," << written << ',' << verified
+                             << ',' << stage << ',' << error_code << '\n';
+                std::cout << "Retry this chunk? [y/N]: " << std::flush;
+                std::string answer;
+                std::getline(std::cin, answer);
+                if (answer.empty() || (answer[0] != 'y' && answer[0] != 'Y')) return false;
+                ++retries;
+            }
+        };
         uint64_t scanned = 0, success_chunks = 0, read_errors = 0;
         std::vector<SlowChunk> chunks;
         std::vector<double> read_latencies;
+        uint64_t immediate_candidates = 0, immediate_rewritten = 0;
+        bool stop_scan = false;
         for (const auto& r : o.ranges) {
-            for (uint64_t off = r.offset; off < r.offset + r.length;) {
+            for (uint64_t off = r.offset; off < r.offset + r.length && !stop_scan;) {
                 const size_t n = static_cast<size_t>(std::min<uint64_t>(io_chunk, r.offset + r.length - off));
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = dev.read_at(off, raw, n);
@@ -307,10 +356,17 @@ int main(int argc, char** argv) {
                     off += n; scanned += n; show_progress("Scan   ", scanned, total_scan); continue;
                 }
                 ++success_chunks;
-                chunks.push_back({off, n, ms});
+                const bool immediate_candidate = o.immediate_rewrite && ms > o.immediate_threshold_ms;
+                if (!o.immediate_rewrite) chunks.push_back({off, n, ms});
                 read_latencies.push_back(ms);
-                if (log) log << off << ',' << n << ',' << ms << ",0,0,0,,0\n";
+                if (log) log << off << ',' << n << ',' << ms << ',' << immediate_candidate << ",0,0,,0\n";
                 off += n; scanned += n; show_progress("Scan   ", scanned, total_scan);
+                if (immediate_candidate) {
+                    ++immediate_candidates;
+                    std::cout << "\nIMMEDIATE_REWRITE offset=" << (off - n) << " length=" << n << " read_ms=" << ms << "\n";
+                    if (rewrite_one({off - n, n, ms}, true)) ++immediate_rewritten;
+                    else { stop_scan = true; break; }
+                }
             }
         }
         uint64_t bin_ms = 20;
@@ -328,8 +384,12 @@ int main(int argc, char** argv) {
         }
         if (histogram.size() < 10) std::cout << "Only " << histogram.size() << " populated bins are possible at the 1 ms minimum.\n";
         std::cout << "Successful chunks: " << success_chunks << "; read errors: " << read_errors << ".\n";
-        std::cout << "Done. Scanned " << scanned << " bytes.\n";
-        {
+        std::cout << (stop_scan ? "Scan stopped after rewrite error. " : "Done. ") << "Scanned " << scanned << " bytes.\n";
+        if (o.immediate_rewrite) {
+            std::cout << "Immediate rewrite threshold: " << o.immediate_threshold_ms << " ms; candidates: "
+                      << immediate_candidates << "; successfully rewritten and verified: " << immediate_rewritten
+                      << "; retries: " << retries << ".\n";
+        } else {
             std::cout << "Enter rewrite threshold in milliseconds (chunks slower than this are candidates): ";
             std::string input;
             std::getline(std::cin, input);
@@ -350,37 +410,12 @@ int main(int argc, char** argv) {
             if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
             uint64_t total_rewrite = 0;
             for (const SlowChunk* c : selected) total_rewrite += c->length;
-            uint64_t rewritten = 0, retries = 0;
+            uint64_t rewritten = 0;
             size_t index = 0;
             bool aborted = false;
             while (index < selected.size()) {
                 const SlowChunk* c = selected[index];
-                bool source_read = dev.read_at(c->offset, raw, c->length);
-                bool written = source_read && dev.write_at(c->offset, raw, c->length);
-                bool verify_read = written && dev.read_at(c->offset, verify, c->length);
-                bool verified = verify_read && std::memcmp(raw, verify, c->length) == 0;
-                if (!source_read || !written || !verify_read || !verified) {
-                    std::string stage;
-                    uint32_t error_code = 0;
-                    if (!source_read) { stage = dev.last_read_stage; error_code = dev.last_read_error; }
-                    else if (!written) { stage = dev.last_write_stage; error_code = dev.last_write_error; }
-                    else if (!verify_read) { stage = "verify/" + dev.last_read_stage; error_code = dev.last_read_error; }
-                    else stage = "verify/data_mismatch";
-                    std::cerr << "CHUNK_FAILURE offset=" << c->offset << " length=" << c->length
-                              << " stage=" << stage << " error_code=" << error_code << "\n";
-                    if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1," << written << ',' << verified
-                                 << ',' << stage << ',' << error_code << '\n';
-                    std::cout << "Retry this chunk and continue from it? [y/N]: " << std::flush;
-                    std::string answer;
-                    std::getline(std::cin, answer);
-                    if (!answer.empty() && (answer[0] == 'y' || answer[0] == 'Y')) {
-                        ++retries;
-                        continue;
-                    }
-                    aborted = true;
-                    break;
-                }
-                if (log) log << c->offset << ',' << c->length << ',' << c->read_ms << ",1,1,1,,0\n";
+                if (!rewrite_one(*c, false)) { aborted = true; break; }
                 rewritten += c->length;
                 ++index;
                 show_progress("Rewrite", rewritten, total_rewrite);
