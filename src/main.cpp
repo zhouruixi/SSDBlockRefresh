@@ -39,6 +39,7 @@ struct Options {
     uint64_t chunk_size = 1024 * 1024;
     bool immediate_rewrite = false;
     double immediate_threshold_ms = 0;
+    bool assume_yes = false;
 };
 
 static void usage() {
@@ -48,6 +49,7 @@ static void usage() {
                  "  --chunk-size SIZE      Read chunk size (default 1M; binary K/M/G suffix)\n"
                  "  --log PATH             Opt-in CSV log; keep it on another device\n"
                  "  --immediate-rewrite-ms N  Confirm once, then rewrite each scanned chunk slower than N ms immediately\n"
+                 "  -y, --yes              Skip confirmations; retry failures up to 3 times automatically\n"
                  "  --range S:E            Start-inclusive, end-exclusive byte positions; binary K/M/G; repeatable\n"
                  "                         S: scans from S to device end; :E scans from device start to E\n"
                  "                         If omitted, enter comma-separated ranges interactively\n"
@@ -106,6 +108,7 @@ static bool parse_args(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") { usage(); return false; }
+        if (a == "-y" || a == "--yes") { o.assume_yes = true; continue; }
         if (a == "--device" || a == "--range" || a == "--chunk-size" || a == "--log" || a == "--immediate-rewrite-ms") {
             if (++i >= argc) throw std::runtime_error("missing value for " + a);
             if (a == "--device") o.device = argv[i];
@@ -281,10 +284,13 @@ int main(int argc, char** argv) {
         if (o.immediate_rewrite) {
             std::cout << "WARNING: immediate rewrite mode will write each successfully read chunk slower than "
                       << o.immediate_threshold_ms << " ms during scanning of " << o.device
-                      << ". Ensure the target is offline and backed up.\nType YES to continue: " << std::flush;
-            std::string confirm;
-            std::getline(std::cin, confirm);
-            if (confirm != "YES") { std::cout << "Scan cancelled.\n"; return 0; }
+                      << ". Ensure the target is offline and backed up.\n";
+            if (!o.assume_yes) {
+                std::cout << "Type YES to continue: " << std::flush;
+                std::string confirm;
+                std::getline(std::cin, confirm);
+                if (confirm != "YES") { std::cout << "Scan cancelled.\n"; return 0; }
+            }
         }
         std::ofstream log;
         if (!o.log_path.empty()) { log.open(o.log_path, std::ios::app); if (!log) throw std::runtime_error("cannot open log path"); log << "offset,length,read_ms,slow,rewritten,verified,write_stage,write_error_code\n"; }
@@ -311,6 +317,7 @@ int main(int argc, char** argv) {
         };
         uint64_t retries = 0;
         auto rewrite_one = [&](const SlowChunk& c, bool use_scanned_data) {
+            uint64_t chunk_retries = 0;
             for (;;) {
                 // Immediate mode can write the data already read into raw during the scan.
                 const bool source_read = use_scanned_data || dev.read_at(c.offset, raw, c.length);
@@ -331,6 +338,16 @@ int main(int argc, char** argv) {
                           << " stage=" << stage << " error_code=" << error_code << "\n";
                 if (log) log << c.offset << ',' << c.length << ',' << c.read_ms << ",1," << written << ',' << verified
                              << ',' << stage << ',' << error_code << '\n';
+                if (o.assume_yes) {
+                    if (chunk_retries >= 3) {
+                        std::cerr << "Automatic retry limit reached for this chunk.\n";
+                        return false;
+                    }
+                    ++chunk_retries;
+                    ++retries;
+                    std::cout << "Auto-retrying failed chunk (" << chunk_retries << "/3).\n";
+                    continue;
+                }
                 std::cout << "Retry this chunk? [y/N]: " << std::flush;
                 std::string answer;
                 std::getline(std::cin, answer);
@@ -404,10 +421,13 @@ int main(int argc, char** argv) {
                 free_buffer();
                 return 0;
             }
-            std::cout << selected.size() << " chunks exceed " << threshold << " ms. Rewrite them? Type YES to continue: ";
-            std::string confirm;
-            std::getline(std::cin, confirm);
-            if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
+            std::cout << selected.size() << " chunks exceed " << threshold << " ms.";
+            if (!o.assume_yes) {
+                std::cout << " Rewrite them? Type YES to continue: " << std::flush;
+                std::string confirm;
+                std::getline(std::cin, confirm);
+                if (confirm != "YES") { free_buffer(); std::cout << "Rewrite cancelled.\n"; return 0; }
+            } else std::cout << " Auto-confirmed by --yes.\n";
             uint64_t total_rewrite = 0;
             for (const SlowChunk* c : selected) total_rewrite += c->length;
             uint64_t rewritten = 0;
